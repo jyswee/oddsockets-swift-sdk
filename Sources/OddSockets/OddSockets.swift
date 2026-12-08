@@ -42,7 +42,7 @@ public func createClient(config: OddSocketsConfig) throws -> OddSocketsClient {
 // MARK: - Version Information
 
 /// The current version of the OddSockets Swift SDK.
-public let SDKVersion = "0.1.0-beta.1"
+public let SDKVersion = "0.1.1"
 
 /// The SDK name.
 public let SDKName = "OddSockets-Swift-SDK"

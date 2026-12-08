@@ -42,15 +42,18 @@ public final class OddSocketsClient: ObservableObject {
     /// One-shot raw event listeners (enhanced request/response) keyed by event name.
     private var rawOnceHandlers: [String: [(Any) -> Void]] = [:]
     private var reconnectAttempts: Int = 0
+    /// Set by disconnect(): a connection the app closed is not reconnected.
+    private var manualDisconnect = false
     private var heartbeatTimer: Timer?
     private var connectionTask: Task<Void, Never>?
 
     // Token-auth (minted-token) state. When a tokenProvider is configured the
     // client resolves a fresh token before every (re)connect and refreshes it
     // silently ahead of expiry.
-    private var currentToken: String?
-    private var tokenExpiresAtMs: Int?
-    private var tokenRefreshTask: Task<Void, Never>?
+    // Internal (not private) so the test target can drive the refresh loop.
+    var currentToken: String?
+    var tokenExpiresAtMs: Int?
+    var tokenRefreshTask: Task<Void, Never>?
     
     // Session stickiness properties
     private let clientIdentifier: String
@@ -196,6 +199,7 @@ public final class OddSocketsClient: ObservableObject {
             return
         }
         
+        manualDisconnect = false
         connectionState = .connecting
         isConnected = false
         await emitEvent(.connected, data: ["userId": userId, "timestamp": Date()])
@@ -214,6 +218,13 @@ public final class OddSocketsClient: ObservableObject {
 
             // Step 2: Connect to assigned worker
             try await connectToWorker()
+
+            // A new connection starts with no subscriptions on the worker:
+            // send every channel the app had subscribed again (none on a first
+            // connect), before the client reports connected.
+            for channel in channels.values {
+                channel.resubscribe()
+            }
 
             connectionState = .connected
             isConnected = true
@@ -255,7 +266,8 @@ public final class OddSocketsClient: ObservableObject {
         }
         
         logger.info("Disconnecting from OddSockets...")
-        
+        manualDisconnect = true
+
         // Stop heartbeat
         stopHeartbeat()
 
@@ -269,9 +281,8 @@ public final class OddSocketsClient: ObservableObject {
         }
         
         // Close socket connection
-        socket?.disconnect()
-        socket = nil
-        
+        retireSocket()
+
         connectionState = .disconnected
         isConnected = false
         workerInfo = (nil, nil)
@@ -363,7 +374,7 @@ public final class OddSocketsClient: ObservableObject {
         var request = URLRequest(url: requestUrl)
         request.httpMethod = "GET"
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
-        request.setValue("OddSockets-Swift-SDK/0.1.0-beta.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("OddSockets-Swift-SDK/0.1.1", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 10
 
         let (data, response) = try await urlSession.data(for: request)
@@ -551,7 +562,7 @@ public final class OddSocketsClient: ObservableObject {
         } else {
             request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
         }
-        request.setValue("OddSockets-Swift-SDK/0.1.0-beta.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("OddSockets-Swift-SDK/0.1.1", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = config.timeout
         
         let (data, response) = try await urlSession.data(for: request)
@@ -593,16 +604,24 @@ public final class OddSocketsClient: ObservableObject {
         let authParams: [String: Any] = isTokenMode
             ? ["token": currentToken ?? "", "userId": userId]
             : ["apiKey": config.apiKey, "userId": userId]
+        // Retire the previous connection first so a client never holds two.
+        retireSocket()
+
+        // The SDK owns reconnecting (a fresh worker assignment each time); the
+        // library's own reconnect would bring the old connection back silently,
+        // without its subscriptions, and next to the SDK's new one.
         let manager = SocketManager(socketURL: url, config: [
             .log(false),
             .compress,
             .connectParams(authParams),
             .forceWebsockets(true),
+            .reconnects(false),
             .handleQueue(socketQueue)
         ])
 
         socketManager = manager
         socket = manager.defaultSocket
+        debugAllManagers.append(manager)
         
         setupSocketEventHandlers()
         
@@ -633,6 +652,32 @@ public final class OddSocketsClient: ObservableObject {
         }
     }
     
+    // MARK: - Test hooks
+
+    /// Every Socket.IO manager this client has created (tests count the live ones).
+    internal var debugAllManagers: [SocketManager] = []
+
+    /// How many of this client's managers still hold a connection.
+    internal var debugLiveConnectionCount: Int {
+        debugAllManagers.filter { $0.status == .connected }.count
+    }
+
+    /// Closes the transport under the client, as a network drop does.
+    internal func debugDropTransport() {
+        socketManager?.engine?.disconnect(reason: "test drop")
+    }
+
+    /// Detaches and closes the current socket and its manager.
+    private func retireSocket() {
+        let oldSocket = socket
+        let oldManager = socketManager
+        socket = nil
+        socketManager = nil
+        oldSocket?.removeAllHandlers()
+        oldSocket?.disconnect()
+        oldManager?.disconnect()
+    }
+
     private func setupSocketEventHandlers() {
         guard let socket = socket else { return }
 
@@ -646,17 +691,15 @@ public final class OddSocketsClient: ObservableObject {
             }
         }
 
-        socket.on(clientEvent: .disconnect) { [weak self] data, _ in
+        socket.on(clientEvent: .disconnect) { [weak self, weak socket] data, _ in
             Task { @MainActor in
                 guard let self = self else { return }
+                // A retired connection, or one the app closed, is not reconnected.
+                guard socket != nil, self.socket === socket, !self.manualDisconnect else { return }
                 self.connectionState = .disconnected
                 self.isConnected = false
                 await self.emitEvent(.disconnected, data: data.first)
-                
-                // Auto-reconnect unless manually disconnected
-                if let reason = data.first as? String, reason != "io client disconnect" {
-                    await self.scheduleReconnect()
-                }
+                await self.scheduleReconnect()
             }
         }
         
@@ -739,8 +782,8 @@ public final class OddSocketsClient: ObservableObject {
         ])
         
         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-        
-        if connectionState == .reconnecting {
+
+        if connectionState == .reconnecting && !manualDisconnect {
             do {
                 try await connect()
             } catch {
@@ -795,7 +838,8 @@ public final class OddSocketsClient: ObservableObject {
     }
 
     /// Arms a single background loop that refreshes the token ahead of expiry.
-    private func scheduleTokenRefresh() {
+    /// Internal (not private) so the test target can drive the refresh loop.
+    func scheduleTokenRefresh() {
         tokenRefreshTask?.cancel()
         guard isTokenMode else { return }
 
@@ -814,7 +858,20 @@ public final class OddSocketsClient: ObservableObject {
                     await self.emitEvent(.tokenRefreshed, data: ["expiresAt": self.tokenExpiresAtMs as Any])
                 } catch {
                     self.logger.warning("Token refresh failed: \(error)")
-                    return
+                    // Retry instead of abandoning: honor the provider's
+                    // TokenRetryAfterError hint (fallback 30s), as long as the
+                    // retry still lands inside the worker's 90s
+                    // stale-while-refresh grace window; outside it, give up
+                    // until the next reconnect re-resolves the token.
+                    // (FEAT-2026-1004-0110)
+                    var retrySec: Double = 30
+                    if let hint = error as? TokenRetryAfterError, hint.retryAfterSeconds > 0 {
+                        retrySec = hint.retryAfterSeconds
+                    }
+                    let retryNowMs = Int(Date().timeIntervalSince1970 * 1000)
+                    guard retryNowMs + Int(retrySec * 1000) < expiresAt + 90_000 else { return }
+                    try? await Task.sleep(nanoseconds: UInt64(retrySec * 1_000_000_000))
+                    if Task.isCancelled { return }
                 }
             }
         }

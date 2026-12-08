@@ -61,3 +61,62 @@ final class OddSocketsTests: XCTestCase {
         XCTAssertEqual(config.managerUrl, ManagerDiscovery.defaultManagerUrl)
     }
 }
+
+// MARK: - Token refresh retry (FEAT-2026-1004-0110)
+
+extension OddSocketsTests {
+    private final class Box {
+        var attempts = 0
+    }
+
+    /// A refresh failure must retry at the provider's TokenRetryAfterError
+    /// hint (not abandon the loop), and the retry must mint successfully.
+    @MainActor
+    func testTokenRefreshRetriesHonoringRetryAfterHint() async throws {
+        let box = Box()
+        let config = OddSocketsConfig(apiKey: "", autoConnect: false, tokenProvider: {
+            box.attempts += 1
+            if box.attempts == 1 {
+                throw TokenRetryAfterError(message: "429 from mint", retryAfterSeconds: 1)
+            }
+            return OddSocketsToken(token: "t-second", exp: Int(Date().timeIntervalSince1970) + 600)
+        })
+        let client = try OddSocketsClient(config: config)
+
+        // Expiry inside the lead window => the loop attempts a refresh at once.
+        client.tokenExpiresAtMs = Int(Date().timeIntervalSince1970 * 1000) + 110_000
+        client.scheduleTokenRefresh()
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(box.attempts, 1, "first attempt should have fired and failed")
+        XCTAssertNil(client.currentToken)
+
+        // Past the 1s hint: the retry must have happened and succeeded.
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        XCTAssertEqual(box.attempts, 2, "retry honoring the 1s hint should have fired")
+        XCTAssertEqual(client.currentToken, "t-second")
+
+        client.tokenRefreshTask?.cancel()
+    }
+
+    /// Outside the worker's 90s stale-while-refresh grace window the loop
+    /// must give up (no hot retry) until the next reconnect re-resolves.
+    @MainActor
+    func testTokenRefreshGivesUpPastGraceWindow() async throws {
+        let box = Box()
+        let config = OddSocketsConfig(apiKey: "", autoConnect: false, tokenProvider: {
+            box.attempts += 1
+            throw OddSocketsError.authenticationError("mint down")
+        })
+        let client = try OddSocketsClient(config: config)
+
+        client.tokenExpiresAtMs = Int(Date().timeIntervalSince1970 * 1000) - 200_000
+        client.scheduleTokenRefresh()
+
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertEqual(box.attempts, 1, "no retry should be armed past the grace window")
+        XCTAssertNil(client.currentToken)
+
+        client.tokenRefreshTask?.cancel()
+    }
+}

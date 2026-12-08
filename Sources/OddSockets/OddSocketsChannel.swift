@@ -142,6 +142,24 @@ public final class OddSocketsChannel: ObservableObject {
         }
     }
     
+    /// Sends this channel's subscription again on a new connection, with its
+    /// original options and handler. The worker forgets a connection's
+    /// subscriptions when it goes; the client calls this after a reconnect.
+    internal func resubscribe() {
+        guard isSubscribed, let client = client, let socket = client.getSocket() else { return }
+        let options = subscriptionOptions ?? SubscribeOptions()
+        let subscribeData: [String: Any] = [
+            "channel": name,
+            "options": [
+                "enable_presence": options.enablePresence,
+                "retain_history": options.retainHistory,
+                "filter_expression": options.filterExpression as Any
+            ]
+        ]
+        socket.emit("subscribe", subscribeData)
+        logger.info("Re-subscribed to channel after reconnect: \(name)")
+    }
+
     /// Subscribes to channel messages with a synchronous handler.
     /// - Parameters:
     ///   - handler: The message handler

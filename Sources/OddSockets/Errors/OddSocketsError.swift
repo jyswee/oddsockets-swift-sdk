@@ -1,5 +1,20 @@
 import Foundation
 
+/// Throw from a `tokenProvider` to tell the client WHEN to retry a failed
+/// mint (e.g. from an HTTP 429's Retry-After header) instead of the default
+/// 30s backoff. (FEAT-2026-1004-0110)
+public struct TokenRetryAfterError: Error, LocalizedError {
+    public let message: String
+    public let retryAfterSeconds: Double
+
+    public init(message: String, retryAfterSeconds: Double) {
+        self.message = message
+        self.retryAfterSeconds = retryAfterSeconds
+    }
+
+    public var errorDescription: String? { message }
+}
+
 /// Base error type for all OddSockets-related errors.
 public enum OddSocketsError: Error, LocalizedError, CustomStringConvertible {
     /// Invalid configuration error.
